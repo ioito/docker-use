@@ -19,8 +19,8 @@ func NewRootCommand(version ...string) *cobra.Command {
 	}
 	root := &cobra.Command{
 		Use:          "docker-use [account]",
-		Short:        "Manage multiple Docker Hub accounts",
-		Long:         "docker-use lets you switch between Docker Hub accounts by isolating configs in ~/.docker-accounts.",
+		Short:        "Manage multiple Docker registry accounts",
+		Long:         "docker-use lets you switch between Docker registry accounts by isolating configs in ~/.docker-accounts. Accounts can log into Docker Hub or any other registry.",
 		Version:      cmdVersion,
 		SilenceUsage: true,
 		Args:         cobra.MaximumNArgs(1),

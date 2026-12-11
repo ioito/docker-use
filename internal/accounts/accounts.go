@@ -16,6 +16,10 @@ import (
 
 var accountNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
+// registryPattern matches a registry host with an optional port, e.g.
+// "ghcr.io" or "registry.example.com:5000".
+var registryPattern = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*(:[0-9]{1,5})?$`)
+
 var reservedAccountNames = map[string]struct{}{
 	"add":        {},
 	"completion": {},
@@ -35,13 +39,15 @@ type Store struct {
 
 // Account represents a single docker-use account.
 type Account struct {
-	Name string
-	Path string
+	Name     string
+	Path     string
+	Registry string
 }
 
 const (
 	currentAccountFile = ".current"
 	usernameFile       = ".username"
+	registryFile       = ".registry"
 )
 
 // NewStore creates a Store, defaulting to ~/.docker-accounts or DOCKER_USE_DIR.
@@ -111,6 +117,45 @@ func validateUsername(username string) error {
 	return nil
 }
 
+// validateRegistry rejects unsafe registry addresses. An empty registry means
+// the default Docker Hub (docker.io).
+func validateRegistry(registry string) error {
+	if registry == "" {
+		return nil
+	}
+	if strings.Contains(registry, "://") {
+		return fmt.Errorf("registry %q must not include a URL scheme; use host[:port], e.g. ghcr.io", registry)
+	}
+	for _, r := range registry {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(";&|`$<>(){}[]*?!\\\"'/%@#^~", r) {
+			return fmt.Errorf("registry contains unsafe character %q", r)
+		}
+	}
+	if !registryPattern.MatchString(registry) {
+		return fmt.Errorf("invalid registry: %q", registry)
+	}
+	return nil
+}
+
+// normalizeRegistry trims surrounding whitespace, a URL scheme, and a trailing
+// slash so registries can be compared and stored consistently.
+func normalizeRegistry(registry string) string {
+	registry = strings.TrimSpace(registry)
+	registry = strings.TrimPrefix(registry, "https://")
+	registry = strings.TrimPrefix(registry, "http://")
+	return strings.TrimSuffix(registry, "/")
+}
+
+// IsDockerHub reports whether the registry refers to Docker Hub (docker.io).
+// An empty registry is treated as Docker Hub.
+func IsDockerHub(registry string) bool {
+	switch normalizeRegistry(registry) {
+	case "", "docker.io", "index.docker.io", "registry-1.docker.io":
+		return true
+	}
+	return false
+}
+
 // List returns sorted account names.
 func (s Store) List() ([]Account, error) {
 	entries, err := os.ReadDir(s.Root)
@@ -126,9 +171,14 @@ func (s Store) List() ([]Account, error) {
 		if validateName(name) != nil {
 			continue
 		}
+		registry, err := s.readAccountFile(name, registryFile, "registry file")
+		if err != nil {
+			registry = ""
+		}
 		accs = append(accs, Account{
-			Name: name,
-			Path: filepath.Join(s.Root, name),
+			Name:     name,
+			Path:     filepath.Join(s.Root, name),
+			Registry: registry,
 		})
 	}
 	sort.Slice(accs, func(i, j int) bool { return accs[i].Name < accs[j].Name })
@@ -235,12 +285,22 @@ func (s Store) Current() (string, string, error) {
 
 // Username returns the Docker Hub username saved when the account was added.
 func (s Store) Username(name string) (string, error) {
+	return s.readAccountFile(name, usernameFile, "username file")
+}
+
+// Registry returns the registry saved when the account was added, or an empty
+// string for the default Docker Hub.
+func (s Store) Registry(name string) (string, error) {
+	return s.readAccountFile(name, registryFile, "registry file")
+}
+
+func (s Store) readAccountFile(name, file, label string) (string, error) {
 	p, err := s.Export(name)
 	if err != nil {
 		return "", err
 	}
-	usernamePath := filepath.Join(p, usernameFile)
-	info, err := os.Lstat(usernamePath)
+	filePath := filepath.Join(p, file)
+	info, err := os.Lstat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil
@@ -248,9 +308,9 @@ func (s Store) Username(name string) (string, error) {
 		return "", err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("username file for account %q is a symlink", name)
+		return "", fmt.Errorf("%s for account %q is a symlink", label, name)
 	}
-	data, err := os.ReadFile(usernamePath)
+	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return "", err
 	}
@@ -279,14 +339,19 @@ func (s Store) Remove(name string) error {
 	return os.RemoveAll(p)
 }
 
-// Add creates an account, runs docker login, and normalizes the config.
-func (s Store) Add(ctx context.Context, name, username string, force bool) error {
+// Add creates an account, runs docker login against the given registry (an
+// empty registry means Docker Hub), and normalizes the config.
+func (s Store) Add(ctx context.Context, name, username, registry string, force bool) error {
 	if err := validateName(name); err != nil {
 		return err
 	}
 	if err := validateUsername(username); err != nil {
 		return err
 	}
+	if err := validateRegistry(registry); err != nil {
+		return err
+	}
+	registry = normalizeRegistry(registry)
 	p := filepath.Join(s.Root, name)
 	if _, err := s.existingAccountPath(name); err == nil {
 		if !force {
@@ -306,7 +371,12 @@ func (s Store) Add(ctx context.Context, name, username string, force bool) error
 		return err
 	}
 
-	cmd := exec.CommandContext(ctx, "docker", "--config", p, "login", "-u", username)
+	args := []string{"--config", p, "login"}
+	if registry != "" {
+		args = append(args, registry)
+	}
+	args = append(args, "-u", username)
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -323,6 +393,12 @@ func (s Store) Add(ctx context.Context, name, username string, force bool) error
 	if err := os.WriteFile(filepath.Join(p, usernameFile), []byte(username+"\n"), 0o600); err != nil {
 		_ = os.RemoveAll(p)
 		return fmt.Errorf("failed to save username: %w", err)
+	}
+	if registry != "" {
+		if err := os.WriteFile(filepath.Join(p, registryFile), []byte(registry+"\n"), 0o600); err != nil {
+			_ = os.RemoveAll(p)
+			return fmt.Errorf("failed to save registry: %w", err)
+		}
 	}
 	return nil
 }
@@ -437,6 +513,13 @@ func CurrentFromEnv(store *Store) (string, error) {
 // DockerHubUsername reads the auths section of a Docker config and returns the
 // username for index.docker.io, if present.
 func DockerHubUsername(configPath string) (string, error) {
+	return RegistryUsername(configPath, "")
+}
+
+// RegistryUsername reads the auths section of a Docker config and returns the
+// username for the given registry, if present. An empty registry means Docker
+// Hub (docker.io).
+func RegistryUsername(configPath, registry string) (string, error) {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return "", err
@@ -449,8 +532,8 @@ func DockerHubUsername(configPath string) (string, error) {
 	if err := json.Unmarshal(data, &config); err != nil {
 		return "", err
 	}
-	for _, reg := range []string{"https://index.docker.io/v1/", "index.docker.io", "registry-1.docker.io", "docker.io"} {
-		cred, ok := config.Auths[reg]
+	for _, key := range registryAuthKeys(registry) {
+		cred, ok := config.Auths[key]
 		if !ok || cred.Auth == "" {
 			continue
 		}
@@ -463,4 +546,14 @@ func DockerHubUsername(configPath string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// registryAuthKeys returns the config.json auth keys that may hold credentials
+// for the given registry, in lookup order.
+func registryAuthKeys(registry string) []string {
+	if IsDockerHub(registry) {
+		return []string{"https://index.docker.io/v1/", "index.docker.io", "registry-1.docker.io", "docker.io"}
+	}
+	reg := normalizeRegistry(registry)
+	return []string{"https://" + reg, reg, "https://" + reg + "/v1/", "https://" + reg + "/v2/"}
 }

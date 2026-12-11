@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -238,5 +239,90 @@ func TestWhoamiFallsBackToStoredUsername(t *testing.T) {
 	}
 	if !strings.Contains(out, "Docker Hub user: alice") {
 		t.Fatalf("output = %q, want stored username", out)
+	}
+}
+
+func TestListShowsRegistries(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DOCKER_USE_DIR", root)
+	for _, tc := range []struct{ name, registry string }{
+		{"default", ""},
+		{"work", "ghcr.io"},
+	} {
+		accountPath := filepath.Join(root, tc.name)
+		if err := os.MkdirAll(accountPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if tc.registry != "" {
+			if err := os.WriteFile(filepath.Join(accountPath, ".registry"), []byte(tc.registry+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	out, _, err := executeCommand(t, "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "default") || !strings.Contains(out, "docker.io") {
+		t.Fatalf("output = %q, want default account with docker.io", out)
+	}
+	if !strings.Contains(out, "work") || !strings.Contains(out, "ghcr.io") {
+		t.Fatalf("output = %q, want work account with ghcr.io", out)
+	}
+}
+
+func TestWhoamiShowsRegistryUser(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DOCKER_USE_DIR", root)
+	accountPath := filepath.Join(root, "work")
+	if err := os.MkdirAll(accountPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auth := base64.StdEncoding.EncodeToString([]byte("alice:secret"))
+	config := `{"auths":{"https://ghcr.io":{"auth":"` + auth + `"}}}`
+	if err := os.WriteFile(filepath.Join(accountPath, "config.json"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accountPath, ".registry"), []byte("ghcr.io\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", accountPath)
+	out, _, err := executeCommand(t, "whoami")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Account: work") {
+		t.Fatalf("output = %q, want account work", out)
+	}
+	if !strings.Contains(out, "Registry: ghcr.io") {
+		t.Fatalf("output = %q, want registry ghcr.io", out)
+	}
+	if !strings.Contains(out, "Registry user: alice") {
+		t.Fatalf("output = %q, want registry user alice", out)
+	}
+}
+
+func TestWhoamiDockerHubAccountKeepsHubLabel(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DOCKER_USE_DIR", root)
+	accountPath := filepath.Join(root, "foo")
+	if err := os.MkdirAll(accountPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auth := base64.StdEncoding.EncodeToString([]byte("alice:secret"))
+	config := `{"auths":{"https://index.docker.io/v1/":{"auth":"` + auth + `"}}}`
+	if err := os.WriteFile(filepath.Join(accountPath, "config.json"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", accountPath)
+	out, _, err := executeCommand(t, "whoami")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Registry: docker.io") {
+		t.Fatalf("output = %q, want registry docker.io", out)
+	}
+	if !strings.Contains(out, "Docker Hub user: alice") {
+		t.Fatalf("output = %q, want Docker Hub user alice", out)
 	}
 }

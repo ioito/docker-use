@@ -34,11 +34,25 @@ func newWhoamiCommand() *cobra.Command {
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Account: %s\n", acc)
 
+			registry := ""
+			if acc != "unknown" {
+				registry, err = store.Registry(acc)
+				if err != nil {
+					return err
+				}
+				registryLabel := registry
+				if registryLabel == "" {
+					registryLabel = "docker.io"
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Registry: %s\n", registryLabel)
+			}
+			label := userLabel(registry)
+
 			configPath := filepath.Join(config, "config.json")
-			user, err := accounts.DockerHubUsername(configPath)
+			user, err := accounts.RegistryUsername(configPath, registry)
 			if err != nil {
 				if os.IsNotExist(err) {
-					fmt.Fprintln(cmd.OutOrStdout(), "Docker Hub user: not logged in")
+					fmt.Fprintf(cmd.OutOrStdout(), "%s: not logged in\n", label)
 					return nil
 				}
 				return err
@@ -52,11 +66,19 @@ func newWhoamiCommand() *cobra.Command {
 				}
 			}
 			if user == "" {
-				fmt.Fprintln(cmd.OutOrStdout(), "Docker Hub user: not logged in")
+				fmt.Fprintf(cmd.OutOrStdout(), "%s: not logged in\n", label)
 				return nil
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Docker Hub user: %s\n", user)
+			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", label, user)
 			return nil
 		},
 	}
+}
+
+// userLabel returns the label used for the logged-in user line in whoami.
+func userLabel(registry string) string {
+	if accounts.IsDockerHub(registry) {
+		return "Docker Hub user"
+	}
+	return "Registry user"
 }

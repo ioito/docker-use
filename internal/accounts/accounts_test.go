@@ -211,7 +211,7 @@ JSON
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if err := s.Add(t.Context(), "foo", "alice", false); err != nil {
+	if err := s.Add(t.Context(), "foo", "alice", "", false); err != nil {
 		t.Fatal(err)
 	}
 	accountPath := filepath.Join(s.Root, "foo")
@@ -239,10 +239,10 @@ JSON
 	if err := os.WriteFile(filepath.Join(accountPath, "marker"), []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Add(t.Context(), "foo", "alice", false); err == nil {
+	if err := s.Add(t.Context(), "foo", "alice", "", false); err == nil {
 		t.Fatal("expected existing account error without force")
 	}
-	if err := s.Add(t.Context(), "foo", "alice", true); err != nil {
+	if err := s.Add(t.Context(), "foo", "alice", "", true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(accountPath, "marker")); !os.IsNotExist(err) {
@@ -259,7 +259,7 @@ func TestAddCleansUpNewAccountOnDockerLoginFailure(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if err := s.Add(t.Context(), "foo", "alice", false); err == nil {
+	if err := s.Add(t.Context(), "foo", "alice", "", false); err == nil {
 		t.Fatal("expected docker login failure")
 	}
 	if _, err := os.Stat(filepath.Join(s.Root, "foo")); !os.IsNotExist(err) {
@@ -482,6 +482,259 @@ func TestDockerHubUsernameIgnoresContainsMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	user, err := DockerHubUsername(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user != "" {
+		t.Errorf("user = %q, want empty", user)
+	}
+}
+
+func TestValidateRegistry(t *testing.T) {
+	good := []string{"ghcr.io", "registry.example.com:5000", "localhost:5000", "registry-1.example.co.uk", "a.io", "gcr.io"}
+	for _, registry := range good {
+		if err := validateRegistry(registry); err != nil {
+			t.Errorf("unexpected error for %q: %v", registry, err)
+		}
+	}
+	if err := validateRegistry(""); err != nil {
+		t.Errorf("empty registry should mean docker.io, got %v", err)
+	}
+	bad := []string{
+		"https://ghcr.io", "http://ghcr.io", "ghcr.io/path", "ghcr.io/",
+		"gh cr.io", "ghcr\t.io", "-ghcr.io", "ghcr..io", "ghcr.io:", "ghcr.io:0x50",
+		"$x", "`x`", "semi;colon", "pipe|x", "line\nbreak", "ghcr_io", "user@ghcr.io",
+	}
+	for _, registry := range bad {
+		if validateRegistry(registry) == nil {
+			t.Errorf("expected error for %q", registry)
+		}
+	}
+}
+
+func TestIsDockerHub(t *testing.T) {
+	for _, registry := range []string{"", "docker.io", "index.docker.io", "registry-1.docker.io", "https://docker.io"} {
+		if !IsDockerHub(registry) {
+			t.Errorf("expected %q to be Docker Hub", registry)
+		}
+	}
+	for _, registry := range []string{"ghcr.io", "gcr.io", "quay.io", "evil-docker.io.example.com"} {
+		if IsDockerHub(registry) {
+			t.Errorf("expected %q not to be Docker Hub", registry)
+		}
+	}
+}
+
+// mockDockerWithRegistry writes a fake docker that records its arguments and
+// stores an auth entry for the server it was asked to log into.
+func mockDockerWithRegistry(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	docker := filepath.Join(bin, "docker")
+	script := `#!/bin/sh
+config=""
+server=""
+expect=""
+for arg in "$@"; do
+  case "$expect" in
+    config) config="$arg"; expect=""; continue ;;
+    user) expect=""; continue ;;
+  esac
+  case "$arg" in
+    --config) expect="config" ;;
+    -u) expect="user" ;;
+    login) ;;
+    *) [ -z "$server" ] && server="$arg" ;;
+  esac
+done
+mkdir -p "$config"
+printf '%s\n' "$@" > "$config/args.txt"
+printf '{"auths":{"https://%s":{"auth":"YWxpY2U6c2VjcmV0"}}}\n' "$server" > "$config/config.json"
+`
+	if err := os.WriteFile(docker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return bin
+}
+
+func TestAddWithRegistry(t *testing.T) {
+	s := tmpStore(t)
+	mockDockerWithRegistry(t)
+
+	if err := s.Add(t.Context(), "work", "alice", "ghcr.io", false); err != nil {
+		t.Fatal(err)
+	}
+	accountPath := filepath.Join(s.Root, "work")
+
+	registry, err := s.Registry("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registry != "ghcr.io" {
+		t.Fatalf("registry = %q, want ghcr.io", registry)
+	}
+
+	argsData, err := os.ReadFile(filepath.Join(accountPath, "args.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(argsData), "\nghcr.io\n") {
+		t.Fatalf("docker login was not given the registry; args = %q", argsData)
+	}
+
+	configData, err := os.ReadFile(filepath.Join(accountPath, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(configData), `"https://ghcr.io"`) {
+		t.Fatalf("config missing ghcr.io auth: %s", configData)
+	}
+	user, err := RegistryUsername(filepath.Join(accountPath, "config.json"), "ghcr.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user != "alice" {
+		t.Fatalf("user = %q, want alice", user)
+	}
+}
+
+func TestAddWithoutRegistryLogsIntoDockerHub(t *testing.T) {
+	s := tmpStore(t)
+	mockDockerWithRegistry(t)
+
+	if err := s.Add(t.Context(), "default", "alice", "", false); err != nil {
+		t.Fatal(err)
+	}
+	accountPath := filepath.Join(s.Root, "default")
+	argsData, err := os.ReadFile(filepath.Join(accountPath, "args.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(argsData)), "\n")
+	loginIdx := -1
+	for i, line := range lines {
+		if line == "login" {
+			loginIdx = i
+			break
+		}
+	}
+	if loginIdx == -1 || loginIdx+1 >= len(lines) || lines[loginIdx+1] != "-u" {
+		t.Fatalf("expected docker login without a server argument; args = %q", argsData)
+	}
+	registry, err := s.Registry("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registry != "" {
+		t.Fatalf("registry = %q, want empty for docker.io account", registry)
+	}
+}
+
+func TestAddRejectsInvalidRegistry(t *testing.T) {
+	s := tmpStore(t)
+	mockDockerWithRegistry(t)
+	for _, registry := range []string{"https://ghcr.io", "ghcr.io/path", "gh cr.io", "-x"} {
+		if err := s.Add(t.Context(), "foo", "alice", registry, false); err == nil {
+			t.Errorf("expected error for registry %q", registry)
+		}
+		if s.Exists("foo") {
+			t.Fatalf("account should not be created for invalid registry %q", registry)
+		}
+	}
+}
+
+func TestRegistryMissingReturnsEmpty(t *testing.T) {
+	s := tmpStore(t)
+	if err := os.MkdirAll(filepath.Join(s.Root, "foo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := s.Registry("foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registry != "" {
+		t.Fatalf("registry = %q, want empty", registry)
+	}
+}
+
+func TestListIncludesRegistry(t *testing.T) {
+	s := tmpStore(t)
+	for _, tc := range []struct{ name, registry string }{
+		{"alpha", ""},
+		{"beta", "ghcr.io"},
+		{"gamma", "registry.example.com:5000"},
+	} {
+		dir := filepath.Join(s.Root, tc.name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if tc.registry != "" {
+			if err := os.WriteFile(filepath.Join(dir, registryFile), []byte(tc.registry+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	accs, err := s.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"alpha": "", "beta": "ghcr.io", "gamma": "registry.example.com:5000"}
+	for _, a := range accs {
+		if got, ok := want[a.Name]; !ok {
+			t.Errorf("unexpected account %q", a.Name)
+		} else if a.Registry != got {
+			t.Errorf("account %q registry = %q, want %q", a.Name, a.Registry, got)
+		}
+	}
+}
+
+func TestRegistryUsername(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	auth := base64.StdEncoding.EncodeToString([]byte("alice:secret"))
+	input := `{
+  "auths": {
+    "https://ghcr.io": {
+      "auth": "` + auth + `"
+    }
+  }
+}`
+	if err := os.WriteFile(configPath, []byte(input), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	user, err := RegistryUsername(configPath, "ghcr.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user != "alice" {
+		t.Errorf("user = %q, want alice", user)
+	}
+	// A different registry must not match.
+	user, err = RegistryUsername(configPath, "gcr.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user != "" {
+		t.Errorf("user = %q, want empty for other registry", user)
+	}
+}
+
+func TestRegistryUsernameIgnoresContainsMatch(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	auth := base64.StdEncoding.EncodeToString([]byte("mallory:secret"))
+	input := `{
+  "auths": {
+    "evil-ghcr.io.example.com": {
+      "auth": "` + auth + `"
+    }
+  }
+}`
+	if err := os.WriteFile(configPath, []byte(input), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	user, err := RegistryUsername(configPath, "ghcr.io")
 	if err != nil {
 		t.Fatal(err)
 	}

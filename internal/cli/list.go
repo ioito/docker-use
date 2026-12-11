@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"text/tabwriter"
 
 	"github.com/chiragagg5k/docker-use/internal/accounts"
 	"github.com/spf13/cobra"
@@ -25,10 +26,15 @@ func newListCommand() *cobra.Command {
 				fmt.Fprintln(cmd.OutOrStdout(), "No accounts found.")
 				return nil
 			}
+			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 			for _, a := range accs {
-				fmt.Fprintln(cmd.OutOrStdout(), a.Name)
+				registry := a.Registry
+				if registry == "" {
+					registry = "docker.io"
+				}
+				fmt.Fprintf(w, "%s\t%s\n", a.Name, registry)
 			}
-			return nil
+			return w.Flush()
 		},
 	}
 }
