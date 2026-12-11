@@ -62,18 +62,7 @@ changelog:
       - "^ci:"
       - "^chore:"
 
-brews:
-  - name: docker-use
-    repository:
-      owner: chiragagg5k
-      name: homebrew-tools
-      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    directory: Formula
-    homepage: "https://github.com/chiragagg5k/docker-use"
-    description: "CLI to manage multiple Docker Hub accounts"
-    license: "MIT"
-    commit_author:
-      name: goreleaserbot
-      email: bot@goreleaser.com
-    test: |
-      system "#{bin}/docker-use --help"
+# The brews section from upstream was removed: publishing a Homebrew formula
+# requires push access to a tap repository (upstream used
+# chiragagg5k/homebrew-tools with HOMEBREW_TAP_GITHUB_TOKEN). Install from
+# the GitHub releases page instead.

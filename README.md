@@ -14,12 +14,7 @@ Docker only reads credentials from the active `DOCKER_CONFIG`, which makes switc
 
 ## Install
 
-```sh
-brew tap chiragagg5k/tools
-brew install docker-use
-```
-
-Or download a binary from the [releases page](https://github.com/chiragagg5k/docker-use/releases).
+Download a binary for your platform (macOS/Linux, amd64/arm64) from the [releases page](https://github.com/ioito/docker-use/releases).
 
 ## Setup
 
